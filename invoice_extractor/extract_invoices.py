@@ -10,7 +10,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 PDF_PATH = str(PROJECT_ROOT / "Adjustment Invoices.pdf")
 OUTPUT_EXCEL = str(PROJECT_ROOT / "invoice_output2.xlsx")
 DPI = 300
-MODEL_NAME = "gemini-2.5-flash"  # supported multimodal model
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")  # change when Google retires a model
 
 
 load_env_file(PROJECT_ROOT / ".env")

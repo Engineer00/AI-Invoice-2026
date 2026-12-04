@@ -1,0 +1,7 @@
+**/node_modules
+AI Invoice Intelligence Dashboard/build
+backend/data
+backend/storage
+backend/.venv
+**/.env
+**/__pycache__

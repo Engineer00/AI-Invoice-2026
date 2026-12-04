@@ -5,7 +5,6 @@ import os
 import sys
 import re
 import random
-import sqlite3
 import io
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,9 +12,9 @@ from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
-from app.db import get_conn, init_db, dumps, loads
+from app.db import IS_SERVERLESS, IntegrityError, USE_POSTGRES, get_conn, init_db, dumps, loads
 from app.schemas import (
     JobStatus,
     Party,
@@ -28,7 +27,12 @@ from app.schemas import (
 )
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-STORAGE_DIR = BASE_DIR / "storage"
+# PDFs are kept in the database (documents.content). The folder is only a local cache;
+# on Vercel the code folder is read-only, so it lives in the temp folder there.
+STORAGE_DIR = Path(
+    os.getenv("STORAGE_DIR")
+    or (Path(__import__("tempfile").gettempdir()) / "invoice-storage" if IS_SERVERLESS else BASE_DIR / "storage")
+)
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 # Ensure repo root is importable (so we can import sibling invoice_extractor/)
@@ -53,6 +57,14 @@ def _load_env_file(env_path: Path) -> None:
 
 _load_env_file(REPO_ROOT / "invoice_extractor" / ".env")
 API_KEY = os.getenv("GEMINI_API_KEY")
+# Google retires model names over time; change GEMINI_MODEL without touching code.
+GEMINI_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash").strip()
+# On Vercel the function stops once it has replied, so uploads are processed inside the
+# upload request instead of in a background task. INLINE_JOBS=1 forces this locally.
+INLINE_JOBS = IS_SERVERLESS or os.getenv("INLINE_JOBS", "") == "1"
+# Public demo: refuse very long PDFs so one upload cannot use up the Gemini quota or time out.
+MAX_UPLOAD_PAGES = max(1, int(os.getenv("MAX_UPLOAD_PAGES", "5") or 5))
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(4 * 1024 * 1024)) or 4 * 1024 * 1024)
 
 # Import extractor library from sibling folder (after sys.path fix)
 from invoice_extractor.lib import INVOICE_FIELDS, extract_from_pdf_bytes  # noqa: E402
@@ -104,9 +116,31 @@ def health():
     return {"status": "healthy"}
 
 
-@app.on_event("startup")
-def _startup():
+_ready = False
+
+
+def _ensure_ready() -> None:
+    """Create tables and load the sample invoices once per process (cold start)."""
+    global _ready
+    if _ready:
+        return
     init_db()
+    from app import demo_seed
+
+    demo_seed.ensure_demo_data(insert_invoice=_insert_invoice_for_page)
+    _ready = True
+
+
+@app.middleware("http")
+async def _ready_middleware(request, call_next):
+    # Lazy start-up instead of a startup event: serverless platforms do not always run
+    # ASGI lifespan events. The daily demo reset is checked here too.
+    if request.url.path.startswith("/api/"):
+        await asyncio.to_thread(_ensure_ready)
+        from app import demo_seed
+
+        await asyncio.to_thread(demo_seed.maybe_daily_reset, _insert_invoice_for_page)
+    return await call_next(request)
 
 
 def _now_iso() -> str:
@@ -141,7 +175,7 @@ async def _extract_pages_with_retry(
                     pdf_bytes,
                     api_key=API_KEY,
                     dpi=dpi,
-                    model_name="gemini-2.5-flash",
+                    model_name=GEMINI_MODEL,
                     only_page=only_page,
                     page_numbers=page_numbers,
                     render_retry=True,  # only triggers zoom-crops when first pass is low readability
@@ -384,13 +418,12 @@ def _insert_invoice_for_page(conn, *, doc_id: str, p) -> tuple[str, bool, bool]:
     return inv_id, needs_review, low_readability
 
 
-async def _run_document_job(*, job_id: str, doc_id: str, stored_path: Path) -> None:
+async def _run_document_job(*, job_id: str, doc_id: str, pdf_bytes: bytes) -> None:
     """
     Background job that extracts pages and writes invoices incrementally.
     """
     try:
         _update_job(job_id=job_id, status="running", message="Reading PDF...")
-        pdf_bytes = stored_path.read_bytes()
         import fitz  # local import to keep startup light
 
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
@@ -714,7 +747,7 @@ def _upsert_party(
                 ),
             )
             return party_id
-        except sqlite3.IntegrityError:
+        except IntegrityError:
             # This happens when we matched an existing party, but applying *new* identifiers
             # (e.g. registration_norm) would collide with another party row.
             # Prefer the canonical row for that identifier.
@@ -775,7 +808,7 @@ def _upsert_party(
                             canonical_id,
                         ),
                     )
-                except sqlite3.IntegrityError:
+                except IntegrityError:
                     # As a last resort, don't persist conflicting identifiers—keep the canonical row.
                     conn.execute(
                         """
@@ -803,7 +836,7 @@ def _upsert_party(
             (party_id, party_type, name_raw, name_norm, ntn_raw, ntn_norm, gst_raw, gst_norm, reg_raw, reg_norm, now, now),
         )
         return party_id
-    except sqlite3.IntegrityError:
+    except IntegrityError:
         # Another concurrent request/job likely inserted the same party identifier.
         # Re-select the existing row and update it with any new non-null details.
         existing_id = _find_by("ntn_norm", ntn_norm) or _find_by("registration_norm", reg_norm)
@@ -837,7 +870,7 @@ def _upsert_party(
                     existing_id,
                 ),
             )
-        except sqlite3.IntegrityError:
+        except IntegrityError:
             # If the update would attach an identifier owned by a different row, "move" it.
             if reg_norm:
                 owner = _find_by("registration_norm", reg_norm)
@@ -922,6 +955,45 @@ def _invoice_list_row_to_model(row) -> InvoiceListItem:
     )
 
 
+def _check_upload_limits(pdf_bytes: bytes) -> None:
+    if len(pdf_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"PDF is too large for this demo (limit {MAX_UPLOAD_BYTES // (1024 * 1024)} MB).",
+        )
+    try:
+        import fitz
+
+        with fitz.open(stream=pdf_bytes, filetype="pdf") as d:
+            pages = len(d)
+    except Exception:
+        raise HTTPException(status_code=400, detail="This file could not be opened as a PDF.")
+    if pages > MAX_UPLOAD_PAGES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"PDF has {pages} pages; this demo accepts up to {MAX_UPLOAD_PAGES}.",
+        )
+
+
+def _store_document(doc_id: str, filename: str, pdf_bytes: bytes, *, is_sample: bool = False) -> str:
+    """Save the PDF in the database (and, outside serverless, also as a local file)."""
+    stored_path = "db"
+    if not IS_SERVERLESS:
+        path = STORAGE_DIR / f"{doc_id}.pdf"
+        path.write_bytes(pdf_bytes)
+        stored_path = str(path)
+    conn = get_conn()
+    try:
+        conn.execute(
+            "INSERT INTO documents (id, filename, stored_path, content, is_sample, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (doc_id, filename, stored_path, pdf_bytes, 1 if is_sample else 0, _now_iso()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return stored_path
+
+
 @app.post("/api/documents", response_model=UploadJobResponse)
 async def upload_document(file: UploadFile = File(...)):
     if file.content_type not in ("application/pdf", "application/x-pdf", "application/acrobat", "applications/vnd.pdf"):
@@ -932,22 +1004,11 @@ async def upload_document(file: UploadFile = File(...)):
     if not API_KEY:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY not configured on backend.")
 
-    doc_id = uuid.uuid4().hex
-    stored_path = STORAGE_DIR / f"{doc_id}.pdf"
-
     pdf_bytes = await file.read()
-    stored_path.write_bytes(pdf_bytes)
+    _check_upload_limits(pdf_bytes)
 
-    created_at = _now_iso()
-    conn = get_conn()
-    try:
-        conn.execute(
-            "INSERT INTO documents (id, filename, stored_path, created_at) VALUES (?, ?, ?, ?)",
-            (doc_id, file.filename or "upload.pdf", str(stored_path), created_at),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    doc_id = uuid.uuid4().hex
+    stored_path = _store_document(doc_id, file.filename or "upload.pdf", pdf_bytes)
 
     # Create a background job and return immediately for progress polling.
     job_id = uuid.uuid4().hex
@@ -966,7 +1027,11 @@ async def upload_document(file: UploadFile = File(...)):
         conn.close()
 
     logger.info("Enqueued job job_id=%s document_id=%s filename=%s", job_id, doc_id, file.filename)
-    asyncio.create_task(_run_document_job(job_id=job_id, doc_id=doc_id, stored_path=stored_path))
+    if INLINE_JOBS:
+        # Finish the work before replying; the job row still records progress and errors.
+        await _run_document_job(job_id=job_id, doc_id=doc_id, pdf_bytes=pdf_bytes)
+    else:
+        asyncio.create_task(_run_document_job(job_id=job_id, doc_id=doc_id, pdf_bytes=pdf_bytes))
 
     return UploadJobResponse(job_id=job_id, document_id=doc_id)
 
@@ -975,16 +1040,24 @@ async def upload_document(file: UploadFile = File(...)):
 def get_document_file(document_id: str):
     conn = get_conn()
     try:
-        row = conn.execute("SELECT stored_path, filename FROM documents WHERE id = ?", (document_id,)).fetchone()
+        row = conn.execute(
+            "SELECT stored_path, filename, content FROM documents WHERE id = ?", (document_id,)
+        ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Document not found.")
         path = row["stored_path"]
         name = row["filename"]
+        content = row["content"]
     finally:
         conn.close()
 
     # IMPORTANT: open inline in browser (do not force download)
-    headers = {"Content-Disposition": f'inline; filename="{name}"'}
+    safe_name = re.sub(r'[^A-Za-z0-9._ -]', "_", name or "document.pdf")
+    headers = {"Content-Disposition": f'inline; filename="{safe_name}"'}
+    if content is not None:
+        return Response(content=bytes(content), media_type="application/pdf", headers=headers)
+    if not path or not Path(path).exists():
+        raise HTTPException(status_code=404, detail="Document file not found.")
     return FileResponse(path, media_type="application/pdf", headers=headers)
 
 
@@ -1375,22 +1448,12 @@ async def reupload_invoice(invoice_id: str, file: UploadFile = File(...)):
         conn.close()
 
     pdf_bytes = await file.read()
+    _check_upload_limits(pdf_bytes)
 
     # Store new document (do not affect other invoices/pages)
     new_doc_id = uuid.uuid4().hex
-    stored_path = STORAGE_DIR / f"{new_doc_id}.pdf"
-    stored_path.write_bytes(pdf_bytes)
-
+    _store_document(new_doc_id, file.filename or "reupload.pdf", pdf_bytes)
     now = _now_iso()
-    conn = get_conn()
-    try:
-        conn.execute(
-            "INSERT INTO documents (id, filename, stored_path, created_at) VALUES (?, ?, ?, ?)",
-            (new_doc_id, file.filename or "reupload.pdf", str(stored_path), now),
-        )
-        conn.commit()
-    finally:
-        conn.close()
 
     # Re-extract only the first page of the reuploaded PDF and use it as the replacement.
     logger.info("Starting reupload extraction for invoice_id=%s new_doc_id=%s bytes=%s", invoice_id, new_doc_id, len(pdf_bytes))

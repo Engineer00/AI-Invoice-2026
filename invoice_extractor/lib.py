@@ -96,6 +96,36 @@ def _is_missing_required_field(cleaned: dict[str, Any], field_name: str) -> bool
         return not _has_supplier_id(cleaned)
     return False
 
+
+def _net_amount_reconciles(cleaned: dict[str, Any]) -> Optional[bool]:
+    """
+    Check the payable amount the way an accountant would.
+    Net should equal Inclusive (+ Advance tax) minus deductions. Invoices differ in which
+    deductions they apply, so any common combination counts as a match.
+    Returns None when there is not enough data to check.
+    """
+    def num(k: str) -> Optional[float]:
+        v = cleaned.get(k)
+        try:
+            return float(v) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    net, inc = num("Net_Amount"), num("Inclusive_Value")
+    if net is None or inc is None or inc <= 0:
+        return None
+    adv = num("Advance_Tax") or 0.0
+    deductions = [num("Discount") or 0.0, num("Return") or 0.0, num("Incentive") or 0.0]
+    tol = max(10.0, 0.01 * inc)
+    from itertools import product
+
+    for use_adv in (True, False):
+        for mask in product((True, False), repeat=3):
+            expected = inc + (adv if use_adv else 0.0) - sum(d for d, m in zip(deductions, mask) if m)
+            if abs(net - expected) <= tol:
+                return True
+    return False
+
 NUMERIC_FIELDS: set[str] = {
     "Exclusive_Value",
     "GST_Sales_Tax",
@@ -235,6 +265,8 @@ Use the clearest/most readable view for each field. If different views conflict,
 
 Important:
 - Handwriting: If a handwritten value is clearly readable, extract it and treat it as OK (do not flag "handwritten" just because it is handwritten).
+- Handwritten corrections: if a printed value is crossed out and a new value is written by hand next to it, extract the HANDWRITTEN value (it is the later correction), set that field's status to "handwritten" and say "handwritten correction" in its reason.
+- Read handwritten digits the way an accountant would: use the column, the currency and the other totals on the page to read a figure, but never invent one; if a handwritten figure is truly illegible, use null.
   Only mark fields as unreadable/blurry/faded/cut_off when you truly cannot read the text/digits.
 - Return field synonyms: "Return" may appear as Return / RET / RT / RTN / Returned / Sales Return / SR / "Less Return" / "Less RT".
   If you see these, extract the corresponding amount into Return. If it is unclear which amount maps to Return, set Return=null and mark it ambiguous.
@@ -321,6 +353,8 @@ Return ONLY valid JSON.
 
 Important:
 - Handwriting: If a handwritten value is clearly readable, extract it and treat it as OK (do not flag "handwritten" just because it is handwritten).
+- Handwritten corrections: if a printed value is crossed out and a new value is written by hand next to it, extract the HANDWRITTEN value (it is the later correction), set that field's status to "handwritten" and say "handwritten correction" in its reason.
+- Read handwritten digits the way an accountant would: use the column, the currency and the other totals on the page to read a figure, but never invent one; if a handwritten figure is truly illegible, use null.
   Only mark fields as unreadable/blurry/faded/cut_off when you truly cannot read the text/digits.
 - Return field synonyms: "Return" may appear as Return / RET / RT / RTN / Returned / Sales Return / SR / "Less Return" / "Less RT".
   If you see these, extract the corresponding amount into Return. If it is unclear which amount maps to Return, set Return=null and mark it ambiguous.
@@ -681,7 +715,7 @@ def extract_from_pdf_bytes(
     pdf_bytes: bytes,
     *,
     api_key: str,
-    model_name: str = "gemini-2.5-flash",
+    model_name: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash"),
     dpi: int = 200,
     only_page: Optional[int] = None,  # 1-based if provided
     page_numbers: Optional[list[int]] = None,  # 1-based if provided
@@ -798,15 +832,11 @@ def extract_from_pdf_bytes(
 
         # Missing mandatory financial fields is a strong signal.
         key_fields = ["Net_Amount", "Inclusive_Value", "Discount", "Return", "Incentive"]
-        missing_key = [f for f in key_fields if not cleaned.get(f)]
+        # 0 is a real value (no discount, no return); only None counts as missing.
+        missing_key = [f for f in key_fields if cleaned.get(f) is None]
         if missing_key:
             system_reasons.append("missing_key_fields")
             system_conf -= 0.5
-
-        # Supplier identifiers are required as a group (at least one).
-        if not _has_supplier_id(cleaned):
-            system_reasons.append("missing_supplier_identifiers")
-            system_conf -= 0.3
 
         # Supplier identifiers are required as a group (at least one).
         if not _has_supplier_id(cleaned):
@@ -828,6 +858,11 @@ def extract_from_pdf_bytes(
         except Exception:
             # ignore parsing issues here; missing/invalid already penalized above
             pass
+
+        # Net payable must add up from the totals and deductions (handwritten or printed).
+        if _net_amount_reconciles(cleaned) is False:
+            system_reasons.append("net_amount_mismatch")
+            system_conf -= 0.3
 
         # If any fields are unreadable/low-confidence, keep confidence conservative.
         if unreadable:
@@ -917,14 +952,11 @@ def extract_from_pdf_bytes(
         system_reasons: list[str] = []
         system_conf = 1.0
         key_fields = ["Net_Amount", "Inclusive_Value", "Discount", "Return", "Incentive"]
-        missing_key = [f for f in key_fields if not cleaned.get(f)]
+        # 0 is a real value (no discount, no return); only None counts as missing.
+        missing_key = [f for f in key_fields if cleaned.get(f) is None]
         if missing_key:
             system_reasons.append("missing_key_fields")
             system_conf -= 0.5
-
-        if not _has_supplier_id(cleaned):
-            system_reasons.append("missing_supplier_identifiers")
-            system_conf -= 0.3
 
         if not _has_supplier_id(cleaned):
             system_reasons.append("missing_supplier_identifiers")
@@ -942,6 +974,9 @@ def extract_from_pdf_bytes(
                     system_conf -= 0.3
         except Exception:
             pass
+        if _net_amount_reconciles(cleaned) is False:
+            system_reasons.append("net_amount_mismatch")
+            system_conf -= 0.3
         if unreadable:
             system_reasons.append("unreadable_or_low_conf_fields")
             system_conf = min(system_conf, 0.4)

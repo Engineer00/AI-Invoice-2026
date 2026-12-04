@@ -140,3 +140,31 @@ The backend stores:
 
 For production reliability, plan to move PDFs to object storage (e.g. Cloudflare R2) and/or migrate DB to a managed database (Postgres).
 
+
+## Hosting on Vercel (public demo)
+
+The front end and the backend run in one Vercel project (`ai-invoice-checker`):
+
+- `vercel.json` builds the React app and sends every `/api/...` request to `api/index.py`, which loads the FastAPI app.
+- Data lives in Neon Postgres when `DATABASE_URL` (or `POSTGRES_URL`) is set; locally, without it, the backend uses SQLite as before. Uploaded PDFs are stored in the database.
+- On Vercel an upload is processed inside the upload request (a function stops once it replies), so uploads are limited to 5 pages and 4 MB.
+
+Environment variables:
+
+| Name | Purpose |
+|---|---|
+| `DATABASE_URL` | Neon connection string (added by the Vercel Neon integration) |
+| `GEMINI_API_KEY` | Google AI Studio key |
+| `GEMINI_MODEL` | Optional, default `gemini-3.5-flash`. Change it when Google retires a model. |
+| `DEMO_SEED` | `0` turns off the 10 sample invoices |
+| `DEMO_RESET_HOURS` | Wipes uploads and reloads the samples every N hours (default 24 on Vercel, 0 locally) |
+| `MAX_UPLOAD_PAGES`, `MAX_UPLOAD_BYTES` | Upload limits (default 5 pages, 4 MB) |
+
+Sample invoices: `backend/demo_seed/pdfs/`, drawn by `backend/demo_seed/make_sample_pdfs.py` from the data in `backend/app/demo_seed.py`. All companies and numbers are fictional; "Jalal Sons" is a dummy buyer name.
+
+### How invoices are checked
+
+- Handwritten values are read and used like printed ones when they are legible. A printed figure that is crossed out and corrected by hand is replaced by the handwritten correction, and the field notes it.
+- The money must add up: excluding value + sales tax = including value, and the net payable must equal including value + advance tax minus discount, return and incentive (any common combination). If not, the invoice goes to review.
+- A value of 0 (no discount, no return) is a real value, not a missing one.
+- Unreadable values are left empty instead of guessed, and the invoice is flagged for a rescan.

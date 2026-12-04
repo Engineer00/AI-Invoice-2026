@@ -29,3 +29,5 @@ AI Invoice Intelligence Dashboard/.vite/
 Thumbs.db
 .vscode/
 
+.vercel
+.env*

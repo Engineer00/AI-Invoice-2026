@@ -1,0 +1,9 @@
+# Python packages for the backend when it runs on Vercel (api/index.py).
+# Keep in step with backend/requirements.txt.
+fastapi
+python-multipart
+pydantic
+PyMuPDF
+google-genai
+openpyxl
+psycopg[binary]

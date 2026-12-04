@@ -1,0 +1,16 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "cd \"AI Invoice Intelligence Dashboard\" && npm install",
+  "buildCommand": "cd \"AI Invoice Intelligence Dashboard\" && VITE_API_BASE_URL= npm run build",
+  "outputDirectory": "AI Invoice Intelligence Dashboard/build",
+  "functions": {
+    "api/index.py": {
+      "maxDuration": 300,
+      "excludeFiles": "{AI Invoice Intelligence Dashboard/**,**/node_modules/**,backend/data/**,backend/storage/**,**/.env}"
+    }
+  },
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index" },
+    { "source": "/((?!api/|assets/).*)", "destination": "/index.html" }
+  ]
+}

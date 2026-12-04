@@ -5,3 +5,4 @@ pydantic
 PyMuPDF
 google-genai
 openpyxl
+psycopg[binary]
